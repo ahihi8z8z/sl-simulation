@@ -16,11 +16,13 @@ SLOTS = 15  # containers the testbed holds; the paper's figures have 60
 # the paper's application names -> the measured profiles in data/profiles (mean times, used RAM per phase)
 APPS = {"llm_2b": "gemma", "yolo_x": "yolo"}
 PROFILES = {k: lab_actions((v,))[0] for k, v in APPS.items()}
-# the paper's arrival rates divided by 4, as the system is 4 times smaller: the same load per container
-RATES = {"llm_2b": [2.0 ** k for k in range(-8, 1)], "yolo_x": [2.0 ** k for k in range(-2, 7)]}
+# the paper's arrival rates divided by 4, as the system is 4 times smaller: the same load per container.
+# Rates above the service capacity (15 slots / mean run time: llm 0.41/s, yolo 32.5/s) are left out —
+# there the queue grows without bound and every lifecycle policy converges to the same saturated point.
+RATES = {"llm_2b": [2.0 ** k for k in range(-8, -1)] + [0.4], "yolo_x": [2.0 ** k for k in range(-2, 6)]}
 ON = 0.001  # the "theta ~ 0" of the 2-state ON case
 FIELDS = ["app", "case", "rate", "theta3", "theta4", "seed", "duration_s", "requests", "served", "queued",
-          "wait_s", "latency_s", "latency_p95_s", "ram_gbs_per_req", "cold", "prewarm", "warm"]
+          "wait_s", "latency_s", "latency_p95_s", "ram_gbs_per_req", "ram_run_gbs", "cold", "prewarm", "warm"]
 
 PHASES = ("pod_start", "init_prewarm", "run", "init_cold")  # the order of a job's times
 
@@ -80,18 +82,19 @@ class Markov(Theory):
         self.used_s["stem"] += dt * len(self.warm_container) * a.ram("stem")
 
 
-def grid(n):
-    """Backward rates from the 2-state ON value to 100 /s, evenly spaced in log."""
-    lo, hi = math.log10(ON), 2.0
+def grid(n, rate):
+    """Backward rates log-spaced over the global [1/100, 1] 1/s — sl-sim-lite statesweep's idle windows
+    of 1..100 s, the same grid at every arrival rate (`rate` is ignored)."""
+    lo, hi = math.log10(1 / 100), math.log10(1.0)
     return [float(f"{10 ** (lo + (hi - lo) * i / (n - 1)):.4g}") for i in range(n)]
 
 
-def cases(n3, n4):
+def cases(n3, n4, rate):
     """Table "Evaluation test cases": (case, theta3, theta4)."""
     out = [("2-state ON", ON, ON), ("2-state OFF", INF, INF)]
-    out += [("3-state WC", t, INF) for t in grid(n3)]
-    out += [("3-state WM", INF, t) for t in grid(n3)]
-    out += [("4-state", t3, t4) for t3 in grid(n4) for t4 in grid(n4)]
+    out += [("3-state WC", t, INF) for t in grid(n3, rate)]
+    out += [("3-state WM", INF, t) for t in grid(n3, rate)]
+    out += [("4-state", t3, t4) for t3 in grid(n4, rate) for t4 in grid(n4, rate)]
     return out
 
 
@@ -114,23 +117,25 @@ def run(point):
     duration = max(requests / rate, turnovers * slow)
     warmup = max(0.1 * duration, 3 * slow)
     env.run(until=warmup)
-    n0, r0, m0 = len(p.arrivals), len(p.records), p.used_memory_seconds()["total"]
+    n0, r0, u0 = len(p.arrivals), len(p.records), p.used_memory_seconds()
     env.run(until=warmup + duration)
     recs = p.records[r0:]
     reqs, served = len(p.arrivals) - n0, len(recs)
     cls = [r[2] for r in recs]
     lat = sorted(r[3] for r in recs)
+    u = p.used_memory_seconds()
     return dict(app=app, case=case, rate=rate, theta3=theta3, theta4=theta4, seed=seed, duration_s=duration,
                 requests=reqs, served=served, queued=len(p.queue), wait_s=sum(r[4] for r in recs) / served,
                 latency_s=sum(lat) / served, latency_p95_s=lat[min(served - 1, int(0.95 * served))],
-                ram_gbs_per_req=(p.used_memory_seconds()["total"] - m0) / 1024 / served,
+                ram_gbs_per_req=(u["total"] - u0["total"]) / 1024 / served,
+                ram_run_gbs=(u["run"] - u0["run"]) / 1024 / served,
                 cold=cls.count("cold"), prewarm=cls.count("prewarm"), warm=cls.count("warm"))
 
 
 def main():
     ap = argparse.ArgumentParser(description="Simulate the paper's evaluation: every test case at every arrival rate.")
     ap.add_argument("--apps", default="yolo_x,llm_2b")
-    ap.add_argument("--n3", type=int, default=41, help="theta values per 3-state case, log-spaced in [0.001, 100]")
+    ap.add_argument("--n3", type=int, default=41, help="theta values per 3-state case, log-spaced around the rate")
     ap.add_argument("--n4", type=int, default=11, help="theta values per axis of the 4-state case")
     ap.add_argument("--requests", type=int, default=10000, help="least arrivals per run")
     ap.add_argument("--turnovers", type=float, default=10, help="least run length, in mean idle lifetimes")
@@ -141,7 +146,7 @@ def main():
 
     points = [(app, case, rate, t3, t4, seed, args.requests, args.turnovers)
               for seed in map(int, args.seeds.split(",")) for app in args.apps.split(",")
-              for rate in RATES[app] for case, t3, t4 in cases(args.n3, args.n4)]
+              for rate in RATES[app] for case, t3, t4 in cases(args.n3, args.n4, rate)]
     points.sort(key=lambda p: -max(p[6], p[2] * p[7] / min(p[3], p[4], 1)))  # longest runs first
     os.makedirs(args.out, exist_ok=True)
     with open(os.path.join(args.out, "config.json"), "w") as f:

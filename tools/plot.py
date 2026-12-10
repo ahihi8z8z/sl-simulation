@@ -1,15 +1,16 @@
 import argparse
 import csv
+import math
 import os
 
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.ticker import FuncFormatter
+from matplotlib.ticker import FuncFormatter, NullLocator
 
 # the paper's figures: file name, results column, axis label
-KPIS = [("p95", "latency_p95_s", "p95 latency (s)"), ("latency", "latency_s", "Latency (s)"),
+KPIS = [("wait", "wait_s", "Mean Queue Wait (s)"), ("latency", "latency_s", "Startup Latency (s)"),
         ("ram", "ram_gbs_per_req", "RAM Per Request (GB·s)")]
 # case, label, line and marker as in the paper
 CASES = [("2-state ON", "2-states ON", dict(color="tab:blue", ls="--", marker="s")),
@@ -87,6 +88,10 @@ def rate_sweep(rows, out, app):
     return best
 
 
+FLOOR = 0.01  # s: below this the latency is a handful of residual colds per 100k requests — the points
+# collapse onto one "≤ 0.01" representative per case, so the tail does not stretch the log axis.
+
+
 def front(points):
     """The non-dominated (ram, latency) points, by rising RAM."""
     out = []
@@ -96,18 +101,43 @@ def front(points):
     return out
 
 
+def thin(pts, x_bounds, y_bounds, gap=0.04):
+    """Markers at least `gap` apart in the displayed linear-x/log-y frame, endpoints always kept —
+    sl-sim-lite statesweep's _thin_markers. The full staircase is still drawn, only markers go."""
+    if len(pts) <= 2:
+        return pts
+    (xlo, xhi), (ylo, yhi) = x_bounds, y_bounds
+    sx, sy = (xhi - xlo) or 1.0, (math.log(yhi) - math.log(ylo)) or 1.0
+    disp = [((x - xlo) / sx, (math.log(y) - math.log(ylo)) / sy) for x, y in pts]
+    keep = [0]
+    for i in range(1, len(pts) - 1):
+        if math.hypot(disp[i][0] - disp[keep[-1]][0], disp[i][1] - disp[keep[-1]][1]) >= gap:
+            keep.append(i)
+    keep.append(len(pts) - 1)
+    return [pts[i] for i in keep]
+
+
 def pareto(rows, out, app, rate):
     """Latency-RAM Pareto front of every case at one arrival rate (Fig. "Pareto fronts")."""
     fig, ax = plt.subplots(figsize=(5.6, 4.6))
+    fronts = {case: front([(r["ram_gbs_per_req"], max(r["latency_s"], FLOOR)) for r in rows
+                           if (r["app"], r["case"], r["rate"]) == (app, case, rate)])
+              for case, _, _ in CASES}
+    xs = [x for pts in fronts.values() for x, _ in pts]
+    ys = [y for pts in fronts.values() for _, y in pts]
+    xb, yb = (min(xs), max(xs)), (min(ys), max(ys))
     for case, text, style in CASES:
-        pts = front([(r["ram_gbs_per_req"], r["latency_s"]) for r in rows
-                     if (r["app"], r["case"], r["rate"]) == (app, case, rate)])
+        pts = thin(fronts[case], xb, yb)
         if len(pts) > 1:
             ax.step(*zip(*pts), where="post", color=style["color"], lw=1.5)
-        ax.scatter(*zip(*pts), marker=FRONT_MARKERS[case], color=style["color"], edgecolor="black", linewidth=0.5,
-                   s=45, zorder=3, label=text)
+        ax.scatter(*zip(*pts), marker=FRONT_MARKERS[case], color=style["color"],
+                   edgecolor="black", linewidth=0.5, s=45, zorder=3, label=text)
     ax.set_yscale("log")
-    ax.yaxis.set_major_formatter(FuncFormatter(lambda y, _: f"{y:g}"))
+    # as sl-sim-lite's _plain_log_y_ticks: geometric ticks between the extremes, plain decimal labels
+    lo, hi = yb
+    ax.set_yticks([lo * (hi / lo) ** (i / 4) for i in range(5)])
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda y, _: f"{y:.2g}"))
+    ax.yaxis.set_minor_locator(NullLocator())
     ax.set_xlabel("RAM Per Request (GB·s)", fontsize=13)
     ax.set_ylabel("Latency (s)", fontsize=13)
     ax.tick_params(labelsize=11)
@@ -121,19 +151,23 @@ def main():
     ap.add_argument("--dir", default="sweep/results")
     args = ap.parse_args()
     with open(os.path.join(args.dir, "results.csv")) as f:
-        rows = mean_rows([{k: v if k in ("app", "case") else float(v) for k, v in r.items()}
-                          for r in csv.DictReader(f)])
+        raw = [{k: v if k in ("app", "case") else float(v) for k, v in r.items()} for r in csv.DictReader(f)]
+    for r in raw:  # the old conventions: startup latency without the queue wait, total allocated RAM
+        r["latency_s"] -= r["wait_s"]
+    rows = mean_rows(raw)
     out = os.path.join(args.dir, "figures")
     for app in sorted({r["app"] for r in rows}):
         if app == "yolo_x":
             theta_sweep(rows, out, app, "3-state WM", "theta4", (0.5, 2.0, 8.0))  # the paper: 2, 8, 32 on 60 containers
+        else:
+            theta_sweep(rows, out, app, "3-state WM", "theta4", (0.0625, 0.125, 0.25))
         best = rate_sweep(rows, out, app)
         pareto(rows, out, app, 0.25)  # the paper: 1 req/s on 60 containers
         with open(os.path.join(args.dir, f"best_ram_{app}.csv"), "w", newline="") as f:  # the plotted points
             w = csv.writer(f)
-            w.writerow(["case", "rate", "theta3", "theta4", "latency_p95_s", "latency_s", "ram_gbs_per_req"])
+            w.writerow(["case", "rate", "theta3", "theta4", "wait_s", "latency_s", "ram_gbs"])
             for (case, rate), r in sorted(best.items()):
-                w.writerow([case, rate, r["theta3"], r["theta4"], r["latency_p95_s"], r["latency_s"], r["ram_gbs_per_req"]])
+                w.writerow([case, rate, r["theta3"], r["theta4"], r["wait_s"], r["latency_s"], r["ram_gbs_per_req"]])
     print(f"figures in {out}")
 
 
