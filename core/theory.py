@@ -48,8 +48,12 @@ class Theory(Platform):
         return self.timeout[c.state]
 
     def on_idle(self, c: Container):
-        self.arm(c, self.idle_time(c))
-        self._retry_queue()
+        delay = self.idle_time(c)
+        if delay <= 0:  # an instant step-down: a zero timer would fire only after the current event,
+            self.on_timeout(c)  # letting the queue serve from a state the policy says is already gone
+        else:
+            self.arm(c, delay)
+            self._retry_queue()
 
     def on_timeout(self, c: Container):
         if c.state == "warm_model":
